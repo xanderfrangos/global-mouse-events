@@ -17,7 +17,7 @@ Import the module and register for the mouse events you'd like to listen to.
 Returns:
 - **x:** The X position of the mouse, relative to the top left of the primary display.
 - **y:** The Y position of the mouse, relative to the top left of the primary display.
-- **button:** Which button was pressed. 1 is left-click. 2 is right-click. 3 is middle-click.
+- **button:** Which button was pressed. 1 is left-click. 2 is right-click. 3 is middle-click. 4 and 5 are side buttons ("XBUTTON1" and "XBUTTON2").
 
 **`mousemove`** — *Fires when the mouse cursor is moved.*\
 Returns:
