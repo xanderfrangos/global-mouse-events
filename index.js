@@ -32,6 +32,8 @@ class MouseEvents extends EventEmitter {
                         payload.axis = button;
                     } else if(event === "mousedown" || event === "mouseup") {
                         payload.button = button;
+                        const mouseData = FromInt32(delta);
+                        if(mouseData) payload.button = 3 + mouseData;
                     }
                     this.emit(event, payload);
                 });
