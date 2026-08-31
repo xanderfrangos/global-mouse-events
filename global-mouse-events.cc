@@ -86,41 +86,150 @@ void onMainThread(Napi::Env env, Napi::Function function, MouseEventContext *pMo
     }
 }
 
-LRESULT CALLBACK HookCallback(int nCode, WPARAM wParam, LPARAM lParam) {
+// Queues one event for the JS thread. Field meanings intentionally mirror the
+// previous WH_MOUSE_LL implementation (WM_* ids, MSLLHOOKSTRUCT-style HIWORD
+// packing in mouseData) so onMainThread and the JS wrapper stay unchanged.
+void emitMouseEvent(UINT wmMessage, DWORD mouseData, const POINT& pt) {
+    auto pMouseEvent = new MouseEventContext();
+    pMouseEvent->nCode = 0;
+    pMouseEvent->wParam = wmMessage;
+    pMouseEvent->ptX = pt.x;
+    pMouseEvent->ptY = pt.y;
+    pMouseEvent->mouseData = mouseData;
 
-    // If not WM_MOUSEMOVE or WM_MOUSEMOVE has been requested, process event
-    if(!(wParam == WM_MOUSEMOVE && !captureMouseMove.load())) {
-        // Prepare data to be processed
-        MSLLHOOKSTRUCT *data = (MSLLHOOKSTRUCT *)lParam;
-        auto pMouseEvent = new MouseEventContext();
-        pMouseEvent->nCode = nCode;
-        pMouseEvent->wParam = wParam;
-        pMouseEvent->ptX = data->pt.x;
-        pMouseEvent->ptY = data->pt.y;
-        pMouseEvent->mouseData = data->mouseData;
+    if (_tsfn.NonBlockingCall(pMouseEvent, onMainThread) != napi_ok) {
+        // Queue full (JS thread busy): drop the event instead of leaking it.
+        delete pMouseEvent;
+    }
+}
 
-        // Process event on non-blocking thread
-        _tsfn.NonBlockingCall(pMouseEvent, onMainThread);
+// Receives WM_INPUT for the raw mouse registration. Raw Input is an observer:
+// unlike a low-level hook, the system never waits on this window to deliver
+// input anywhere else, so a slow consumer can only delay its own events -
+// never the system cursor.
+LRESULT CALLBACK RawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_INPUT) {
+        RAWINPUT input;
+        UINT size = sizeof(input);
+
+        // Filter only on dwType. Precision-touchpad scrolling and
+        // SendInput-injected events arrive with header.hDevice == NULL and
+        // must not be rejected.
+        if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, &input, &size,
+                            sizeof(RAWINPUTHEADER)) != (UINT)-1
+            && input.header.dwType == RIM_TYPEMOUSE) {
+
+            const RAWMOUSE& mouse = input.data.mouse;
+            const USHORT flags = mouse.usButtonFlags;
+            const bool wantMove = captureMouseMove.load();
+
+            // A single packet can carry motion and button/wheel changes together.
+            if (flags != 0 || wantMove) {
+                POINT pt = { 0, 0 };
+
+                // Raw packets carry relative motion, so the absolute position
+                // comes from the cursor. On failure (e.g. secure desktop
+                // transitions), emit nothing rather than garbage coordinates.
+                if (GetCursorPos(&pt)) {
+
+                    if (flags & RI_MOUSE_LEFT_BUTTON_DOWN)   emitMouseEvent(WM_LBUTTONDOWN, 0, pt);
+                    if (flags & RI_MOUSE_LEFT_BUTTON_UP)     emitMouseEvent(WM_LBUTTONUP, 0, pt);
+                    if (flags & RI_MOUSE_RIGHT_BUTTON_DOWN)  emitMouseEvent(WM_RBUTTONDOWN, 0, pt);
+                    if (flags & RI_MOUSE_RIGHT_BUTTON_UP)    emitMouseEvent(WM_RBUTTONUP, 0, pt);
+                    if (flags & RI_MOUSE_MIDDLE_BUTTON_DOWN) emitMouseEvent(WM_MBUTTONDOWN, 0, pt);
+                    if (flags & RI_MOUSE_MIDDLE_BUTTON_UP)   emitMouseEvent(WM_MBUTTONUP, 0, pt);
+
+                    // XBUTTON1/2 are packed into the HIWORD of mouseData,
+                    // matching MSLLHOOKSTRUCT for WM_XBUTTON* messages.
+                    if (flags & RI_MOUSE_BUTTON_4_DOWN)      emitMouseEvent(WM_XBUTTONDOWN, 1 << 16, pt);
+                    if (flags & RI_MOUSE_BUTTON_4_UP)        emitMouseEvent(WM_XBUTTONUP, 1 << 16, pt);
+                    if (flags & RI_MOUSE_BUTTON_5_DOWN)      emitMouseEvent(WM_XBUTTONDOWN, 2 << 16, pt);
+                    if (flags & RI_MOUSE_BUTTON_5_UP)        emitMouseEvent(WM_XBUTTONUP, 2 << 16, pt);
+
+                    // usButtonData holds the signed 16-bit wheel delta; shift
+                    // it into the HIWORD to match MSLLHOOKSTRUCT.mouseData.
+                    if (flags & RI_MOUSE_WHEEL)
+                        emitMouseEvent(WM_MOUSEWHEEL,  ((DWORD)mouse.usButtonData) << 16, pt);
+                    if (flags & RI_MOUSE_HWHEEL)
+                        emitMouseEvent(WM_MOUSEHWHEEL, ((DWORD)mouse.usButtonData) << 16, pt);
+
+                    if (wantMove) {
+                        // Motion detection must respect the device's coordinate
+                        // mode: absolute-mode packets (RDP, tablets, VMs) carry
+                        // a position even for button-only changes, so compare
+                        // against the previous position instead of testing for
+                        // nonzero. This wndproc runs on a single thread, so
+                        // statics are safe.
+                        static LONG lastAbsX = -1, lastAbsY = -1;
+                        bool moved;
+                        if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) {
+                            moved = (mouse.lLastX != lastAbsX || mouse.lLastY != lastAbsY);
+                            lastAbsX = mouse.lLastX;
+                            lastAbsY = mouse.lLastY;
+                        } else {
+                            moved = (mouse.lLastX != 0 || mouse.lLastY != 0);
+                        }
+                        if (moved) emitMouseEvent(WM_MOUSEMOVE, 0, pt);
+                    }
+                }
+            }
+        }
     }
 
-    // Let Windows continue with this event as normal
-    return CallNextHookEx(NULL, nCode, wParam, lParam);
+    // For WM_INPUT, DefWindowProc is required so the system can free the raw
+    // input buffers; for everything else it is ordinary default handling.
+    return DefWindowProc(hwnd, msg, wParam, lParam);
+}
+
+bool setRawInputRegistration(HWND hwnd, bool enable) {
+    RAWINPUTDEVICE rid;
+    rid.usUsagePage = 0x01;                    // HID_USAGE_PAGE_GENERIC
+    rid.usUsage = 0x02;                        // HID_USAGE_GENERIC_MOUSE
+    rid.dwFlags = enable ? RIDEV_INPUTSINK : RIDEV_REMOVE;
+    rid.hwndTarget = enable ? hwnd : NULL;     // RIDEV_REMOVE requires NULL
+
+    return RegisterRawInputDevices(&rid, 1, sizeof(rid)) != FALSE;
 }
 
 DWORD WINAPI MouseHookThread(LPVOID lpParam) {
-    MSG msg;
-    HHOOK hook = installEventHook.load() ? SetWindowsHookEx(WH_MOUSE_LL, HookCallback, NULL, 0) : NULL;
+    // Message-only window: never rendered, exists solely to receive WM_INPUT.
+    // The class name is PID-qualified so two processes can never collide.
+    wchar_t className[64];
+    wsprintfW(className, L"GlobalMouseEventsRawInput_%lu", GetCurrentProcessId());
 
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = RawInputWndProc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = className;
+    RegisterClassW(&wc);
+
+    HWND hwnd = CreateWindowExW(0, className, L"", 0, 0, 0, 0, 0,
+                                HWND_MESSAGE, NULL, wc.hInstance, NULL);
+
+    bool registered = (hwnd != NULL && installEventHook.load())
+        ? setRawInputRegistration(hwnd, true)
+        : false;
+
+    MSG msg;
     while (GetMessage(&msg, NULL, 0, 0) > 0) {
-        if (msg.message != WM_USER) continue;
-        if (!installEventHook.load() && hook != NULL) {
-            if (!UnhookWindowsHookEx(hook)) break;
-            hook = NULL;
-        } else if (installEventHook.load() && hook == NULL) {
-            hook = SetWindowsHookEx(WH_MOUSE_LL, HookCallback, NULL, 0);
-            if (hook == NULL) break;
+        if (msg.message == WM_USER) {
+            // Doorbell from pauseMouseEvents/resumeMouseEvents. The flag is
+            // the source of truth, so bursts of pause/resume coalesce safely.
+            const bool wanted = installEventHook.load();
+            if (hwnd != NULL && wanted != registered) {
+                if (setRawInputRegistration(hwnd, wanted)) {
+                    registered = wanted;
+                }
+            }
+            continue;
         }
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);   // Routes WM_INPUT to RawInputWndProc
     }
+
+    if (registered && hwnd != NULL) setRawInputRegistration(hwnd, false);
+    if (hwnd != NULL) DestroyWindow(hwnd);
+    UnregisterClassW(className, wc.hInstance);
 
     _tsfn.Release();
     return GetLastError();
